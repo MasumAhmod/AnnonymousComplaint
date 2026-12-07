@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import secrets
 from fastapi import FastAPI, Depends, Request, Form, Cookie
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
@@ -9,7 +10,7 @@ from sqlalchemy import text
 
 from backend.database import get_db
 
-# Load key=value pairs from root .env using Python standard library
+# Load key=value pairs from root .env before importing optional helpers
 env_path = Path(__file__).resolve().parent.parent / ".env"
 if env_path.exists():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -18,7 +19,43 @@ if env_path.exists():
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
+try:
+    from utils.security import (
+        generate_tracking_id,
+        normalize_tracking_id,
+        verify_password,
+        sign_session_token,
+        verify_session_token,
+    )
+except ImportError:
+    def generate_tracking_id(prefix: str = "MUST", hex_bytes: int = 3) -> str:
+        return f"{prefix}-{secrets.token_hex(hex_bytes).upper()}"
+
+    def normalize_tracking_id(tracking_id: str | None) -> str:
+        return (tracking_id or "").strip().upper()
+
+    def verify_password(plain_password: str, stored_password: str) -> bool:
+        return bool(plain_password and stored_password and secrets.compare_digest(stored_password, plain_password))
+
+    def sign_session_token(payload_value: str) -> str:
+        return payload_value
+
+    def verify_session_token(token: str | None) -> str | None:
+        return token
+
+try:
+    from utils.email import send_tracking_receipt, send_status_update
+except ImportError:
+    def send_tracking_receipt(to_email: str, tracking_id: str, category_name: str) -> bool:
+        return False
+
+    def send_status_update(to_email: str, tracking_id: str, new_status: str) -> bool:
+        return False
+
 app = FastAPI(title="MU Anonymous Grievance Portal")
+
+# Serve static assets such as frontend/static/picture.jpg
+app.mount("/static", StaticFiles(directory="frontend/static"), name="static")
 
 # Mount frontend templates directory (run uvicorn from project root)
 templates = Jinja2Templates(directory="frontend")
@@ -27,12 +64,12 @@ templates = Jinja2Templates(directory="frontend")
 ADMIN_CREDENTIALS = {
     "proctor": {
         "password": os.getenv("PROCTOR_PASSWORD", "mup1234"),
-        "role": "Proctor Office"
+        "role": "Proctor Office",
     },
     "dsw": {
         "password": os.getenv("DSW_PASSWORD", "mu1234"),
-        "role": "Directorate of Student Welfare (DSW)"
-    }
+        "role": "Directorate of Student Welfare (DSW)",
+    },
 }
 
 VALID_STATUSES = ["Pending", "Working on it", "Solved"]
@@ -42,14 +79,18 @@ def get_categories(db: Session):
     return db.execute(text("SELECT id, name FROM categories ORDER BY id ASC")).fetchall()
 
 
-def get_authenticated_admin(admin_session: str | None) -> dict[str, str] | None:
-    if not admin_session:
-        return None
-    return ADMIN_CREDENTIALS.get(admin_session)
+def get_authenticated_admin(admin_session: str | None) -> tuple[str | None, dict[str, str] | None]:
+    admin_key = verify_session_token(admin_session)
+    if not admin_key:
+        return None, None
+    record = ADMIN_CREDENTIALS.get(admin_key)
+    if not record:
+        return None, None
+    return admin_key, record
 
 
 # ==========================================
-# 1. STUDENT PORTAL ROUTES (`index.html`)
+# 1. STUDENT PORTAL ROUTES (`frontend/index.html`)
 # ==========================================
 @app.get("/", response_class=HTMLResponse)
 def read_student_portal(request: Request, tab: str = "submit", db: Session = Depends(get_db)):
@@ -60,7 +101,7 @@ def read_student_portal(request: Request, tab: str = "submit", db: Session = Dep
         "categories": categories,
         "tracking_id": None,
         "status": None,
-        "error": None
+        "error": None,
     })
 
 
@@ -69,7 +110,7 @@ def submit_grievance(
     request: Request,
     category_id: int = Form(...),
     description: str = Form(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     categories = get_categories(db)
     clean_description = description.strip()
@@ -81,11 +122,10 @@ def submit_grievance(
             "categories": categories,
             "tracking_id": None,
             "status": None,
-            "error": "Description cannot be empty."
+            "error": "Description cannot be empty.",
         })
 
-    # Generate unique tracking ID (e.g., MUST-7F3A2B)
-    tracking_id = f"MUST-{secrets.token_hex(3).upper()}"
+    tracking_id = generate_tracking_id()
 
     try:
         query = text("""
@@ -95,7 +135,7 @@ def submit_grievance(
         db.execute(query, {
             "t_id": tracking_id,
             "cat_id": category_id,
-            "desc": clean_description
+            "desc": clean_description,
         })
         db.commit()
     except Exception:
@@ -106,7 +146,7 @@ def submit_grievance(
             "categories": categories,
             "tracking_id": None,
             "status": None,
-            "error": "Submission failed. Please verify your category selection and try again."
+            "error": "Submission failed. Please verify your category selection and try again.",
         })
 
     return templates.TemplateResponse(request, "index.html", {
@@ -115,7 +155,7 @@ def submit_grievance(
         "categories": categories,
         "tracking_id": tracking_id,
         "status": None,
-        "error": None
+        "error": None,
     })
 
 
@@ -128,7 +168,7 @@ def read_track_page(request: Request, db: Session = Depends(get_db)):
         "categories": categories,
         "tracking_id": None,
         "status": None,
-        "error": None
+        "error": None,
     })
 
 
@@ -136,10 +176,10 @@ def read_track_page(request: Request, db: Session = Depends(get_db)):
 def track_grievance(
     request: Request,
     tracking_id: str = Form(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     categories = get_categories(db)
-    clean_id = tracking_id.strip().upper()
+    clean_id = normalize_tracking_id(tracking_id)
 
     query = text("SELECT status FROM complaints WHERE tracking_id = :t_id")
     result = db.execute(query, {"t_id": clean_id}).fetchone()
@@ -154,7 +194,7 @@ def track_grievance(
         "searched_id": clean_id,
         "tracking_id": None,
         "status": status,
-        "error": error
+        "error": error,
     })
 
 
@@ -165,16 +205,17 @@ def track_grievance(
 def read_admin_login(
     request: Request,
     error: str | None = None,
-    admin_session: str | None = Cookie(None)
+    admin_session: str | None = Cookie(None),
 ):
-    if get_authenticated_admin(admin_session):
+    _, admin_record = get_authenticated_admin(admin_session)
+    if admin_record:
         return RedirectResponse(url="/admin", status_code=303)
 
     error_msg = "Invalid Admin ID or Password." if error else None
     return templates.TemplateResponse(request, "admin.html", {
         "request": request,
         "logged_in": False,
-        "error": error_msg
+        "error": error_msg,
     })
 
 
@@ -182,25 +223,26 @@ def read_admin_login(
 def process_admin_login(
     request: Request,
     username: str = Form(...),
-    password: str = Form(...)
+    password: str = Form(...),
 ):
     clean_user = username.strip().lower()
     admin_record = ADMIN_CREDENTIALS.get(clean_user)
 
-    if admin_record and secrets.compare_digest(admin_record["password"], password):
+    if admin_record and verify_password(password, admin_record["password"]):
         response = RedirectResponse(url="/admin", status_code=303)
         response.set_cookie(
             key="admin_session",
-            value=clean_user,
+            value=sign_session_token(clean_user),
             httponly=True,
-            samesite="lax"
+            samesite="lax",
+            max_age=60 * 60 * 12,
         )
         return response
 
     return templates.TemplateResponse(request, "admin.html", {
         "request": request,
         "logged_in": False,
-        "error": "Invalid Admin ID or Password."
+        "error": "Invalid Admin ID or Password.",
     }, status_code=401)
 
 
@@ -218,9 +260,9 @@ def admin_logout():
 def read_admin_portal(
     request: Request,
     admin_session: str | None = Cookie(None),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    admin_record = get_authenticated_admin(admin_session)
+    admin_key, admin_record = get_authenticated_admin(admin_session)
     if not admin_record:
         return RedirectResponse(url="/admin/login", status_code=303)
 
@@ -242,11 +284,11 @@ def read_admin_portal(
     return templates.TemplateResponse(request, "admin.html", {
         "request": request,
         "logged_in": True,
-        "current_admin": admin_session,
+        "current_admin": admin_key,
         "role": admin_record["role"],
         "stats": stats,
         "complaints": complaints,
-        "statuses": VALID_STATUSES
+        "statuses": VALID_STATUSES,
     })
 
 
@@ -256,17 +298,20 @@ def update_complaint_status(
     tracking_id: str,
     status: str = Form(...),
     admin_session: str | None = Cookie(None),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    if not get_authenticated_admin(admin_session):
+    _, admin_record = get_authenticated_admin(admin_session)
+    if not admin_record:
         return RedirectResponse(url="/admin/login", status_code=303)
 
     if status not in VALID_STATUSES:
         return RedirectResponse(url="/admin", status_code=303)
 
+    clean_id = normalize_tracking_id(tracking_id)
+
     try:
         query = text("UPDATE complaints SET status = :status WHERE tracking_id = :t_id")
-        db.execute(query, {"status": status, "t_id": tracking_id.strip().upper()})
+        db.execute(query, {"status": status, "t_id": clean_id})
         db.commit()
     except Exception:
         db.rollback()
