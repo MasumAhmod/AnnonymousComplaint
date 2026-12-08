@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import os
 from pathlib import Path
 import secrets
@@ -10,7 +12,7 @@ from sqlalchemy import text
 
 from backend.database import get_db
 
-# Load key=value pairs from root .env before importing optional helpers
+# Load key=value pairs from root .env before reading environment variables
 env_path = Path(__file__).resolve().parent.parent / ".env"
 if env_path.exists():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -19,38 +21,47 @@ if env_path.exists():
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
-try:
-    from utils.security import (
-        generate_tracking_id,
-        normalize_tracking_id,
-        verify_password,
-        sign_session_token,
-        verify_session_token,
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-change-in-production")
+
+
+def generate_tracking_id(prefix: str = "MUST", hex_bytes: int = 3) -> str:
+    return f"{prefix}-{secrets.token_hex(hex_bytes).upper()}"
+
+
+def normalize_tracking_id(tracking_id: str | None) -> str:
+    return (tracking_id or "").strip().upper()
+
+
+def verify_password(plain_password: str, stored_password: str) -> bool:
+    return bool(
+        plain_password
+        and stored_password
+        and secrets.compare_digest(stored_password, plain_password)
     )
-except ImportError:
-    def generate_tracking_id(prefix: str = "MUST", hex_bytes: int = 3) -> str:
-        return f"{prefix}-{secrets.token_hex(hex_bytes).upper()}"
 
-    def normalize_tracking_id(tracking_id: str | None) -> str:
-        return (tracking_id or "").strip().upper()
 
-    def verify_password(plain_password: str, stored_password: str) -> bool:
-        return bool(plain_password and stored_password and secrets.compare_digest(stored_password, plain_password))
+def sign_session_token(payload_value: str) -> str:
+    signature = hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        payload_value.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload_value}.{signature}"
 
-    def sign_session_token(payload_value: str) -> str:
+
+def verify_session_token(token: str | None) -> str | None:
+    if not token or "." not in token:
+        return None
+    payload_value, signature = token.rsplit(".", 1)
+    expected_signature = hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        payload_value.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if hmac.compare_digest(expected_signature, signature):
         return payload_value
+    return None
 
-    def verify_session_token(token: str | None) -> str | None:
-        return token
-
-try:
-    from utils.email import send_tracking_receipt, send_status_update
-except ImportError:
-    def send_tracking_receipt(to_email: str, tracking_id: str, category_name: str) -> bool:
-        return False
-
-    def send_status_update(to_email: str, tracking_id: str, new_status: str) -> bool:
-        return False
 
 app = FastAPI(title="MU Anonymous Grievance Portal")
 
@@ -60,7 +71,7 @@ app.mount("/static", StaticFiles(directory="frontend/static"), name="static")
 # Mount frontend templates directory (run uvicorn from project root)
 templates = Jinja2Templates(directory="frontend")
 
-# Admin credentials loaded from .env with local development fallbacks
+# Admin credentials loaded from environment with local development fallbacks
 ADMIN_CREDENTIALS = {
     "proctor": {
         "password": os.getenv("PROCTOR_PASSWORD", "mup1234"),
